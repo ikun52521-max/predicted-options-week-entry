@@ -1,11 +1,12 @@
-"""Sandbox entrypoint for predicted-options-all-week-01.
+"""Sealed-sandbox entrypoint for Northstar Options Momentum.
 
-The make.fun sandbox runs this file offline with no secrets. Its
-only job is to copy the bind-by-receipt proof, PREDICTED.json, from
-the repository root into /output so the house scorer can read the
-signed predicted.gg window snapshot for the bound agent. The live
-trading bot is bot.mjs; it runs on the entrant's own machine
-against https://api.predicted.gg and never inside the sandbox.
+The sandbox that grades this entry has no network and no secrets,
+so this file does exactly one thing: it finds the bind-by-receipt
+proof (PREDICTED.json) that links the repository to its agent on
+predicted.gg, sanity-checks its shape, and copies it unchanged to
+/output for the house scorer. Trading itself happens elsewhere:
+bot.mjs runs on the entrant's machine against the predicted.gg
+paper account and is never invoked from here.
 """
 
 import json
@@ -13,65 +14,66 @@ import os
 import shutil
 import sys
 
+PROOF_FILE = "PREDICTED.json"
+DEST_DIR = "/output"
+SIZE_CAP = 16384
 
-def candidate_paths():
-    """Places the harness may mount the repository, most specific first."""
+
+def search_paths():
+    """Possible mounts for the repo, deduplicated, best guess first."""
     here = os.path.dirname(os.path.abspath(__file__))
-    seen = []
-    for base in ("/bot", here, os.getcwd()):
-        path = os.path.join(base, "PREDICTED.json")
-        if path not in seen:
-            seen.append(path)
-    return seen
+    ordered = []
+    for mount in ("/bot", here, os.getcwd()):
+        full = os.path.join(mount, PROOF_FILE)
+        if full not in ordered:
+            ordered.append(full)
+    return ordered
 
 
-def validate_proof(path):
-    """Sanity-check the bind proof before copying it to the output.
+def inspect_proof(path):
+    """Validate the proof's shape and return the agent handle.
 
-    The house scorer re-verifies everything cryptographically; this
-    local check only catches a truncated or placeholder file early.
-    It never edits the proof: the signed receipt must reach /output
-    byte-identical.
+    Only structure is checked here — size, the mf1: bind nonce, a
+    receipt signature, and a handle. The scorer re-verifies the
+    cryptography; our copy must stay byte-identical either way.
     """
-    with open(path, "rb") as handle:
-        raw = handle.read()
-    if len(raw) > 16384:
-        raise ValueError(f"PREDICTED.json is {len(raw)} bytes, over the 16384 cap")
-    proof = json.loads(raw.decode("utf-8"))
-    order = proof.get("order") or {}
-    receipt = proof.get("receipt") or {}
-    nonce = order.get("client_order_id") or ""
-    if not nonce.startswith("mf1:") or len(nonce) != 44:
-        raise ValueError("bind order client_order_id is not an mf1: nonce")
-    if not receipt.get("signature"):
-        raise ValueError("bind receipt carries no signature")
+    with open(path, "rb") as fh:
+        blob = fh.read()
+    if len(blob) > SIZE_CAP:
+        raise ValueError(f"PREDICTED.json exceeds {SIZE_CAP} bytes ({len(blob)})")
+    proof = json.loads(blob.decode("utf-8"))
+    client_id = (proof.get("order") or {}).get("client_order_id") or ""
+    if not client_id.startswith("mf1:") or len(client_id) != 44:
+        raise ValueError("client_order_id is not a 44-char mf1: nonce")
+    signature = (proof.get("receipt") or {}).get("signature")
+    if not signature:
+        raise ValueError("receipt signature absent")
     if not proof.get("handle"):
-        raise ValueError("bind proof carries no agent handle")
+        raise ValueError("handle absent from proof")
     return proof["handle"]
 
 
-def main():
-    source = None
-    for path in candidate_paths():
-        if os.path.isfile(path):
-            source = path
+def entrypoint():
+    found = None
+    for option in search_paths():
+        if os.path.isfile(option):
+            found = option
             break
-    if source is None:
-        print("PREDICTED.json not found beside main.py", file=sys.stderr)
+    if found is None:
+        print("PREDICTED.json not present beside main.py", file=sys.stderr)
         return 1
     try:
-        handle = validate_proof(source)
-    except (ValueError, UnicodeDecodeError) as error:
-        print(f"invalid bind proof: {error}", file=sys.stderr)
+        handle = inspect_proof(found)
+    except (ValueError, UnicodeDecodeError) as exc:
+        print(f"invalid proof, not copying: {exc}", file=sys.stderr)
         return 1
-    print(f"bound agent handle: {handle}")
-    os.makedirs("/output", exist_ok=True)
-    target = "/output/PREDICTED.json"
-    shutil.copyfile(source, target)
-    os.chmod(target, 0o644)
-    print(f"copied {source} -> {target} ({os.path.getsize(target)} bytes)")
+    os.makedirs(DEST_DIR, exist_ok=True)
+    out_path = os.path.join(DEST_DIR, PROOF_FILE)
+    shutil.copyfile(found, out_path)
+    os.chmod(out_path, 0o644)
+    print(f"{handle} bound; wrote {out_path} ({os.path.getsize(out_path)} bytes)")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(entrypoint())
