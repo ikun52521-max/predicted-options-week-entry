@@ -1,31 +1,37 @@
-// Northstar Options Momentum: live options bot for
-// predicted-options-all-week-01 on predicted.gg.
+// Northstar Options Momentum — live options bot for the make.fun
+// bounty predicted-options-all-week-01, trading paper options on
+// predicted.gg across US listed and Deribit crypto contracts.
 //
-// Scoring is annualized MPPM(gamma=10) over five NYSE trading-day
-// splits: variance is punished far more than return is rewarded,
-// one liquidation puts the entry on the -100 floor, and only a
-// score above cash par takes a paid place. Long options have a
-// defined worst case (the premium paid), so the bot only ever
-// buys options, never sells them naked, and keeps total premium
-// at risk to a small slice of the $100k paper equity:
+// Why this shape: the race scores annualized MPPM(gamma=10) over
+// five NYSE trading-day splits. Gamma 10 punishes variance far
+// more than it rewards return, one liquidation drops the entry
+// to the -100 floor, and only a score above cash par takes a
+// paid place. Long options are the natural instrument for that
+// payoff: the worst case is the premium paid, known in advance,
+// so the bot only ever buys options, never sells them naked,
+// and keeps total premium at risk to a small slice of the $100k
+// paper equity. A steady risk-on week lifts the book above par;
+// a flat or falling week loses only that small premium slice.
 //
-//   open     buy a small basket: one US listed SPY call (so the
-//            window signs on the NYSE trading-day grid) plus
+//   open     buy a small basket: one US listed SPY call, so the
+//            window signs on the NYSE trading-day grid, plus
 //            Deribit BTC and ETH calls in minimum clips.
 //   add      buy another minimum clip of each held contract on
-//            later sessions, staging premium across the week and
-//            adding tagged fills.
-//   flatten  sell every position back before the deadline lock
-//            so the final split holds no expiry gap risk.
-//   status   print account, positions and the order counter.
+//            later sessions, staging premium across the week
+//            and adding tagged fills toward the 10-fill gate.
+//   flatten  sell every position back before the deadline
+//            lock, so the final split holds no expiry gap risk.
+//   status   print equity, cash, positions and the counter.
 //
 // Every race order is a market order with asset_class "option",
 // tagged mf1.<commit8>.<n> with a counter persisted in
-// bot-state.json: the tagged share stays at 100% and the window
-// fill count clears the 10-fill gate across the week. The bot
-// reads its key from CT_API_KEY and the submitted commit prefix
-// from RACE_COMMIT8; no secret is ever committed. Symbols can be
-// overridden with TRADE_SYMBOLS (comma-separated symbol:qty).
+// bot-state.json, so the tagged share stays at 100%. The key is
+// read from CT_API_KEY and the submitted commit prefix from
+// RACE_COMMIT8 at run time; no secret is ever committed. A leg
+// the venue refuses (contract left the list, market shut) is
+// logged and skipped, never retried blind, and symbols can be
+// overridden with TRADE_SYMBOLS (comma-separated symbol:qty)
+// when the listed contracts roll.
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -132,6 +138,14 @@ async function cmdStatus(state) {
 }
 
 async function cmdOpen(state) {
+  const acct = await account();
+  const equity = Number(acct.equity ?? acct.equity_usd ?? 0);
+  if (!(equity > 0)) {
+    // Never open blind: without a readable equity figure the
+    // sizing premise (premium is a small slice) cannot be held.
+    console.error('equity unreadable; refusing to open');
+    process.exit(1);
+  }
   const held = new Set((await positions()).map((p) => p.symbol));
   for (const leg of basket()) {
     if (held.has(leg.symbol)) {
@@ -145,7 +159,8 @@ async function cmdOpen(state) {
       });
     } catch (err) {
       // A refused contract (left the list, market shut) must not
-      // stop the other legs; the scheduler retries next session.
+      // stop the other legs; the scheduler retries next session,
+      // and TRADE_SYMBOLS can name a replacement contract.
       console.error(`open ${leg.symbol} refused: ${err.message}`);
     }
   }
@@ -153,6 +168,7 @@ async function cmdOpen(state) {
 
 async function cmdAdd(state) {
   const held = new Set((await positions()).map((p) => p.symbol));
+  let added = 0;
   for (const leg of basket()) {
     if (!held.has(leg.symbol)) continue;
     try {
@@ -160,29 +176,38 @@ async function cmdAdd(state) {
         symbol: leg.symbol, asset_class: 'option', side: 'buy',
         type: 'market', time_in_force: 'day', qty: leg.qty,
       });
+      added += 1;
     } catch (err) {
       console.error(`add ${leg.symbol} refused: ${err.message}`);
     }
   }
+  if (!added) console.log('no held basket legs to add to');
 }
 
 async function cmdFlatten(state) {
   const pos = await positions();
+  let closed = 0;
   for (const p of pos) {
     const qty = Number(p.qty ?? 0);
     if (!qty) continue;
     try {
+      // Long premium sells back; a short (never opened by this
+      // bot, but handled anyway) buys back its full qty.
       await placeOrder(state, {
         symbol: p.symbol, asset_class: 'option',
         side: qty > 0 ? 'sell' : 'buy',
         type: 'market', time_in_force: 'day',
         qty: String(Math.abs(qty)),
       });
+      closed += 1;
     } catch (err) {
+      // Keep flattening the rest; a stuck leg is reported, and
+      // the scheduler can run flatten again before the lock.
       console.error(`flatten ${p.symbol} refused: ${err.message}`);
     }
   }
   if (!pos.length) console.log('already flat');
+  else console.log(`flatten sent for ${closed} of ${pos.length} positions`);
 }
 
 const cmd = process.argv[2] || 'status';
